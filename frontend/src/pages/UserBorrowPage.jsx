@@ -41,7 +41,7 @@ const STATUS_LABEL = {
 };
 
 function StatusBadge({ status, dueDate }) {
-  const overdue = status === "borrowed" && dueDate && new Date(dueDate) < new Date();
+  const overdue = status === "overdue" || (status === "borrowed" && dueDate && new Date(dueDate) < new Date());
   const label = overdue ? "Overdue" : STATUS_LABEL[status] || status;
   const cls = overdue
     ? "ub-badge--overdue"
@@ -188,6 +188,7 @@ export default function UserBorrowPage() {
       case "pending_borrow":
         return <button className="ub-btn-disabled" disabled><Icons.Clock /> Awaiting Approval</button>;
       case "borrowed":
+      case "overdue":
         return (
           <button className="ub-btn-return" onClick={() => handleReturn(borrow.book_id)}>
             <Icons.Return /> Return Book
@@ -257,7 +258,7 @@ export default function UserBorrowPage() {
             <div className="ub-grid">
               {paginatedCurrent.map((b) => {
                 const img = coverUrl(b);
-                const overdue = b.status === "borrowed" && new Date(b.due_date) < new Date();
+                const overdue = b.status === "overdue" || (b.status === "borrowed" && new Date(b.due_date) < new Date());
                 return (
                   <div className="ub-card" key={b.id}>
                     <div className="ub-cover">

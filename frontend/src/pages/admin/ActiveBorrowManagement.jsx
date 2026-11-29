@@ -50,6 +50,7 @@ const STATUS_CONFIG = {
   pending_borrow:  { label: "Pending Approval", cls: "badge-pending" },
   borrowed:        { label: "Borrowed",          cls: "badge-borrowed" },
   pending_return:  { label: "Pending Return",    cls: "badge-pending-return" },
+  overdue:         { label: "Overdue",           cls: "badge-overdue" },
   returned:        { label: "Returned",          cls: "badge-returned" },
 };
 
@@ -57,6 +58,7 @@ const FILTERS = [
   { value: "all",            label: "All" },
   { value: "pending_borrow", label: "Pending Approval" },
   { value: "borrowed",       label: "Borrowed" },
+  { value: "overdue",        label: "Overdue" },
   { value: "pending_return", label: "Pending Return" },
   { value: "returned",       label: "Returned" },
 ];
@@ -93,7 +95,7 @@ export default function ActiveBorrowManagement() {
       const list = data.borrows || [];
       setStats({
         pending:       list.filter(b => b.status === "pending_borrow").length,
-        active:        list.filter(b => b.status === "borrowed").length,
+        active:        list.filter(b => b.status === "borrowed" || b.status === "overdue").length,
         pendingReturn: list.filter(b => b.status === "pending_return").length,
         total:         list.length,
       });
@@ -384,7 +386,7 @@ export default function ActiveBorrowManagement() {
                               </button>
                             </>
                           )}
-                          {b.status === "borrowed" && (
+                          {(b.status === "borrowed" || b.status === "overdue") && (
                             <button className="abm-btn abm-btn-return" onClick={() => directReturn(b.id)}>
                               <Icons.Return /> Return
                             </button>
@@ -663,6 +665,7 @@ export default function ActiveBorrowManagement() {
         .badge-borrowed      { background: #DBEAFE; color: #1E3A8A; }
         .badge-pending-return { background: #FFEDD5; color: #7C2D12; }
         .badge-returned      { background: #D1FAE5; color: #064E3B; }
+        .badge-overdue       { background: #FBDCD5; color: #A13D2B; }
         .badge-default       { background: var(--sage); color: var(--ink-soft); }
 
         /* ── Action buttons ── */

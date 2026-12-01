@@ -24,7 +24,7 @@ import { startNotificationCron } from "./cron/notificationCron.js";
 import supportChatRoutes from "./routes/supportChatRoutes.js";
 import wishlistRoutes from "./routes/wishlistRoutes.js";
 import attendanceRoutes from "./routes/Attendanceroutes.js";
-
+import { startAttendanceCron } from "./cron/attendanceCron.js";
 import fineRoutes from "./routes/fineRoutes.js";
 import { startRecommendationCron } from "./cron/recommendationCron.js";
 
@@ -176,6 +176,7 @@ const io = new Server(server, {
 app.set("io", io);
 startNotificationCron(io);
 startRecommendationCron();
+startAttendanceCron();
 /* ===========================
    Socket Events
 =========================== */

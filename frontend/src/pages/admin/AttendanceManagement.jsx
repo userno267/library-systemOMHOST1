@@ -17,8 +17,9 @@ const Icons = {
   Dot:      ({ color }) => <svg width="7" height="7" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4" fill={color}/></svg>,
 };
 
+// Today's date in Manila time (matches the backend), not UTC
 function todayDate() {
-  return new Date().toISOString().slice(0, 10);
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Manila" });
 }
 
 export default function AttendanceManagement() {
@@ -74,9 +75,15 @@ export default function AttendanceManagement() {
     return `${hrs}h ${mins}m`;
   };
 
-  const StatusBadge = ({ row }) => row.time_out
-    ? <span className="att-badge badge-out"><Icons.Dot color="#14532D" /> Completed</span>
-    : <span className="att-badge badge-in"><Icons.Dot color="#B8860B" /> Inside</span>;
+  const StatusBadge = ({ row }) => {
+    if (row.time_out) {
+      return <span className="att-badge badge-out"><Icons.Dot color="#14532D" /> Completed</span>;
+    }
+    if (row.auto_closed) {
+      return <span className="att-badge badge-out"><Icons.Dot color="#5C5546" /> Auto-closed</span>;
+    }
+    return <span className="att-badge badge-in"><Icons.Dot color="#B8860B" /> Inside</span>;
+  };
 
   return (
     <>

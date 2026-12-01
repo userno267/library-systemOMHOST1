@@ -403,6 +403,7 @@ export const fetchAttendanceReportData = async (query = {}) => {
        DATE_FORMAT(a.date, '%Y-%m-%d') AS date,
        DATE_FORMAT(a.time_in, '%H:%i') AS time_in,
        DATE_FORMAT(a.time_out, '%H:%i') AS time_out,
+       a.auto_closed,
        CASE
          WHEN a.time_out IS NOT NULL
          THEN TIMESTAMPDIFF(MINUTE, a.time_in, a.time_out)
@@ -415,8 +416,10 @@ export const fetchAttendanceReportData = async (query = {}) => {
     [startDate, endDate]
   );
 
-  const completed = rows.filter((r) => r.time_out).length;
-  const stillIn = rows.filter((r) => !r.time_out).length;
+  // Auto-closed rows (no time out, closed by the nightly cron) count as completed
+  const isFinished = (r) => r.time_out || r.auto_closed;
+  const completed = rows.filter(isFinished).length;
+  const stillIn = rows.filter((r) => !isFinished(r)).length;
   const uniqueStudents = new Set(rows.map((r) => r.lrn)).size;
 
   const durations = rows
@@ -438,7 +441,6 @@ export const fetchAttendanceReportData = async (query = {}) => {
     },
   };
 };
-
 /* =========================================
    EXPRESS HANDLER FACTORY
    One place for validation, timing, logging and error handling.

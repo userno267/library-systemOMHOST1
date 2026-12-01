@@ -104,6 +104,7 @@ export const getAttendance = async (req, res) => {
          a.date,
          a.time_in,
          a.time_out,
+         a.auto_closed,
          u.full_name,
          u.lrn,
          u.id AS user_id

@@ -277,10 +277,11 @@ export const getCurrentlyBorrowedReportData = async (query = {}) => {
 
 /* =========================================
    4️⃣ OVERDUE & FINE REPORT
-   Still-out books past their due date. Joined to the real fines
-   table (auto overdue fines only — manual lost/damaged/other fines
-   are excluded so a book is never listed twice). Falls back to a
-   ₱5 "would-be" fine if the daily cron hasn't created the row yet.
+   Still-out books past their due date. Joined to ONE auto overdue
+   fine per borrow (the lowest id), so a book is never listed twice
+   even if duplicate fine rows exist. Manual lost/damaged/other fines
+   are excluded. Falls back to a ₱5 "would-be" fine if the daily cron
+   hasn't created the row yet.
 ========================================= */
 export const getOverdueReportData = async (query = {}) => {
   dbg("overdue: date range ignored (shows everything currently overdue)");
@@ -300,8 +301,11 @@ export const getOverdueReportData = async (query = {}) => {
      JOIN books bk ON br.book_id = bk.id
      JOIN users u ON br.user_id = u.id
      LEFT JOIN fines f
-       ON f.borrow_id = br.id
-      AND (f.fine_type IS NULL OR f.fine_type NOT IN ${MANUAL_FINE_TYPES_SQL})
+       ON f.id = (
+         SELECT MIN(f2.id) FROM fines f2
+         WHERE f2.borrow_id = br.id
+           AND (f2.fine_type IS NULL OR f2.fine_type NOT IN ${MANUAL_FINE_TYPES_SQL})
+       )
      WHERE br.status IN ${ACTIVE_SQL}
        AND br.due_date < NOW()
      ORDER BY days_overdue DESC`,

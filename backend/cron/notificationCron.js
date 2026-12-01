@@ -71,11 +71,17 @@ export const startNotificationCron = (io) => {
           [borrow.id]
         );
 
-        // create fine if one doesn't exist yet for this borrow
+        // one auto overdue fine per borrow (no UNIQUE key exists on borrow_id,
+        // so INSERT IGNORE did nothing and a new fine was added every run)
         await db.query(
-          `INSERT IGNORE INTO fines (user_id, borrow_id, amount, status)
-           VALUES (?, ?, 5.00, 'unpaid')`,
-          [borrow.user_id, borrow.id]
+          `INSERT INTO fines (user_id, borrow_id, amount, status)
+           SELECT ?, ?, 5.00, 'unpaid' FROM DUAL
+           WHERE NOT EXISTS (
+             SELECT 1 FROM fines
+             WHERE borrow_id = ?
+               AND (fine_type IS NULL OR fine_type NOT IN ('lost','damaged','other'))
+           )`,
+          [borrow.user_id, borrow.id, borrow.id]
         );
 
         // check if overdue notification already sent today

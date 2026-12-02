@@ -387,23 +387,20 @@ def recommend_for_user(user_id, top_n=10, min_score=0.05, override_borrowed_ids=
 # EVALUATION
 # ===============================
 def build_eval_split(ratio=0.2, seed=42):
-    """Deterministic per-user split of distinct borrowed books.
-    Returns (train, test, train_ratings). train_ratings feeds train_cf()
-    so the collaborative model never sees the test books."""
+    """Seeded per-user split with the same eligibility rule as before
+    (at least 5 borrow records). Test books that the model was trained on
+    are removed, so no book is both trained on and tested for a user.
+    Returns (train, test, train_ratings)."""
     print(f"[Eval] Building split (ratio={ratio}, seed={seed})...")
-    pairs = pd.read_sql(
-        "SELECT user_id, book_id, MAX(status = 'borrowed') AS is_out "
-        "FROM borrows GROUP BY user_id, book_id",
-        engine,
-    )
+    records = pd.read_sql("SELECT user_id, book_id, status FROM borrows", engine)
 
     rng = random.Random(seed)
-    train, test = defaultdict(list), defaultdict(list)
+    train_sets, test_sets = defaultdict(set), defaultdict(set)
     train_rows = []
     eligible = 0
 
-    for u, grp in pairs.groupby("user_id"):
-        rows = grp.sort_values("book_id").to_dict("records")
+    for u, grp in records.groupby("user_id"):
+        rows = grp.sort_values(["book_id", "status"]).to_dict("records")
         if len(rows) < 5:
             continue
         eligible += 1
@@ -411,17 +408,24 @@ def build_eval_split(ratio=0.2, seed=42):
         cut = int(len(rows) * (1 - ratio))
 
         for r in rows[:cut]:
-            train[int(u)].append(int(r["book_id"]))
+            b = int(r["book_id"])
+            train_sets[int(u)].add(b)
             train_rows.append({
                 "user_id": int(u),
-                "book_id": int(r["book_id"]),
-                "value": 2 if r["is_out"] else 1,
+                "book_id": b,
+                "value": 2 if r["status"] == "borrowed" else 1,
             })
-        for r in rows[cut:]:
-            test[int(u)].append(int(r["book_id"]))
 
+        for r in rows[cut:]:
+            b = int(r["book_id"])
+            if b not in train_sets[int(u)]:
+                test_sets[int(u)].add(b)
+
+    train = {u: sorted(b) for u, b in train_sets.items()}
+    test = {u: sorted(b) for u, b in test_sets.items() if b}
     train_ratings = pd.DataFrame(train_rows, columns=["user_id", "book_id", "value"])
-    print(f"[Eval] {eligible} users eligible (≥5 distinct books); {len(train_rows)} training records")
+    print(f"[Eval] {eligible} users eligible (≥5 borrow records); "
+          f"{len(train_rows)} training records; {len(test)} users with unseen test books")
     return train, test, train_ratings
 
 

@@ -26,9 +26,9 @@ const libraryInfo = {
   name: "Oriental Mindoro National High School Library",
   about:
     "A school library serving students and faculty of Oriental Mindoro National High School, offering physical books, digital reads, and a librarian-assisted borrowing system.",
-  location: "TODO: fill in campus address, e.g. 'Oriental Mindoro National High School, Calapan City, Oriental Mindoro'",
-  contact_email: "TODO: fill in a real contact email, e.g. library@omnhs.edu.ph",
-  contact_phone: "TODO: fill in a contact number if available",
+  location: "San Vicente East (along J. P. Rizal Street), Calapan City, Oriental Mindoro, Philippines [Highlight end] ",
+  contact_email: "renchalia.colocar@deped.gov.ph",
+  contact_phone: "09563862478",
   opening_hours: "7:30 am - 5:00 pm",
   borrow_limit: "No limit — you may borrow as many books as you'd like at once",
   borrow_duration_days: 3,

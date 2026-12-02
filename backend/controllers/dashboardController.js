@@ -8,9 +8,18 @@ dotenv.config();
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
+const TZ = process.env.REPORT_TZ || "Asia/Manila";
+
 // notificationCron.js flips late books from 'borrowed' → 'overdue', so every
 // "still out" count must include BOTH statuses or late books disappear.
 const ACTIVE_SQL = "('borrowed','overdue')";
+
+// Minimum complete months needed before a trend line is fitted
+const MIN_MONTHS_FOR_REGRESSION = 3;
+
+// Current month as YYYY-MM in the configured timezone
+const currentMonthInTz = () =>
+  new Date().toLocaleDateString("en-CA", { timeZone: TZ }).slice(0, 7);
 
 /* ================= JSON HELPERS ================= */
 function extractJSON(text) {
@@ -338,15 +347,25 @@ export const generateMLInsight = async (req, res) => {
       return res.status(400).json({ error: "Missing ML data" });
     }
 
-    // ── Compute forecast via linear regression (real ML, no library needed) ──
-    const forecast = forecastNextMonth(monthlyVolume);
+    // ── Forecast from COMPLETE months only ──
+    // The current month is still in progress, so including it makes the trend
+    // look like a collapse (and can push the prediction to 0).
+    const currentMonth = currentMonthInTz();
+    const completeMonths = monthlyVolume.filter(m => m.month < currentMonth);
+
+    const forecast = forecastNextMonth(completeMonths);
 
     // ── Build insight purely from data first (used as fallback AND to reduce prompt size) ──
     const builtInInsight = buildInsightFromData({
-      forecast, monthlyVolume, dowPattern, subjectDemand, overdueRisk, bookHeat
+      forecast,
+      monthlyVolume: completeMonths,
+      dowPattern,
+      subjectDemand,
+      overdueRisk,
+      bookHeat
     });
 
-    // ── Try Groq only if data is rich enough to be worth it ──
+    // ── Try Groq only for the descriptive text ──
     // Send an ultra-minimal prompt to stay well under the 6000 TPM limit
     let parsed = null;
 
@@ -356,7 +375,6 @@ export const generateMLInsight = async (req, res) => {
 
       const prompt = `Return ONLY valid JSON, no markdown.
 {
-  "forecastSummary": "one sentence about the ${forecast} predicted borrows trend",
   "peakDay": "one sentence about this day pattern: ${JSON.stringify(dowPattern?.slice(0,7))}",
   "subjectInsights": [{"subject":"string","insight":"string"}],
   "hotBooks": [{"title":"string","insight":"string"}],
@@ -383,7 +401,9 @@ Rules: subjectInsights max 3, hotBooks max 3, recommendations max 3.`;
     // ── Merge: use Groq text where available, built-in data everywhere else ──
     const final = {
       predictedNextMonth:  forecast,
-      forecastSummary:     parsed?.forecastSummary  || builtInInsight.forecastSummary,
+      // Always the built-in sentence: it states the real method and month count,
+      // which an LLM sentence could misstate.
+      forecastSummary:     builtInInsight.forecastSummary,
       peakDay:             parsed?.peakDay          || builtInInsight.peakDay,
       subjectInsights:     parsed?.subjectInsights  || builtInInsight.subjectInsights,
       atRiskStudents:      builtInInsight.atRiskStudents,   // always from real data
@@ -402,17 +422,30 @@ Rules: subjectInsights max 3, hotBooks max 3, recommendations max 3.`;
 /* ================= BUILT-IN INSIGHT BUILDER ================= */
 // Generates meaningful insight text from raw data without needing an LLM.
 // This is the guaranteed fallback and also pre-fills atRiskStudents always.
+// NOTE: monthlyVolume here is COMPLETE months only (current month excluded).
 function buildInsightFromData({ forecast, monthlyVolume, dowPattern, subjectDemand, overdueRisk, bookHeat }) {
 
   // Forecast summary
-  const last = monthlyVolume?.[monthlyVolume.length - 1];
-  const prev = monthlyVolume?.[monthlyVolume.length - 2];
+  const n = monthlyVolume?.length || 0;
+  const last = monthlyVolume?.[n - 1];
+  const prev = monthlyVolume?.[n - 2];
+
   let trend = "stable";
   if (last && prev) {
     if (Number(last.total_borrows) > Number(prev.total_borrows)) trend = "upward";
     else if (Number(last.total_borrows) < Number(prev.total_borrows)) trend = "downward";
   }
-  const forecastSummary = `Based on ${monthlyVolume?.length || 0} months of data using linear regression, next month is projected at ${forecast} borrows. The current trend is ${trend}.`;
+
+  let forecastSummary;
+  if (n === 0) {
+    forecastSummary = "Not enough complete months of data to forecast yet.";
+  } else {
+    const method =
+      n >= MIN_MONTHS_FOR_REGRESSION
+        ? "linear regression"
+        : "a simple average (too little history for a trend line)";
+    forecastSummary = `Based on ${n} complete month${n === 1 ? "" : "s"} of data using ${method}, next month is projected at ${forecast} borrows. The current trend is ${trend}.`;
+  }
 
   // Peak day
   const peakDayRow = dowPattern?.reduce((max, d) => (Number(d.total) > Number(max.total) ? d : max), dowPattern?.[0] || {});
@@ -490,15 +523,20 @@ function buildInsightFromData({ forecast, monthlyVolume, dowPattern, subjectDema
 
 /* ================= LINEAR REGRESSION HELPER ================= */
 // Least-squares linear regression — predicts next month borrow volume.
-// Defensible as real ML in capstone: O(n) computation, no external library.
-function forecastNextMonth(monthlyVolume) {
-  if (!monthlyVolume || monthlyVolume.length < 2) {
-    return Number(monthlyVolume?.[0]?.total_borrows) || 0;
+// Expects COMPLETE months only. With fewer than MIN_MONTHS_FOR_REGRESSION
+// months there is too little history for a trend line, so it returns the
+// average instead of extrapolating from two points.
+function forecastNextMonth(months) {
+  if (!months || months.length === 0) return 0;
+
+  const y = months.map(m => Number(m.total_borrows));
+  const n = y.length;
+
+  if (n < MIN_MONTHS_FOR_REGRESSION) {
+    return Math.round(y.reduce((a, b) => a + b, 0) / n);
   }
 
-  const n   = monthlyVolume.length;
-  const x   = monthlyVolume.map((_, i) => i);
-  const y   = monthlyVolume.map(m => Number(m.total_borrows));
+  const x = y.map((_, i) => i);
 
   const sumX  = x.reduce((a, b) => a + b, 0);
   const sumY  = y.reduce((a, b) => a + b, 0);

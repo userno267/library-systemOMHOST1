@@ -109,17 +109,18 @@ print(f"[TF-IDF] Matrix shape: {tfidf_matrix.shape} (books x features) ✅")
 # ===============================
 # COLLABORATIVE FILTERING (SVD)
 # ===============================
-def train_cf():
+def train_cf(ratings=None):
     print("[CF] Loading borrow data for collaborative filtering...")
-    ratings = pd.read_sql("SELECT user_id, book_id, status FROM borrows", engine)
+
+    if ratings is None:
+        ratings = pd.read_sql("SELECT user_id, book_id, status FROM borrows", engine)
+        ratings["value"] = ratings["status"].apply(lambda x: 2 if x == "borrowed" else 1)
 
     if ratings.empty:
         print("[CF] ⚠️  No borrow data found — collaborative filtering disabled")
         return None, None, None
 
     print(f"[CF] Loaded {len(ratings)} borrow records")
-
-    ratings["value"] = ratings["status"].apply(lambda x: 2 if x == "borrowed" else 1)
 
     matrix = ratings.pivot_table(
         index="user_id",
@@ -191,10 +192,10 @@ def format_book(book_id, score, rec_type, reason):
 # ===============================
 # TF-IDF FALLBACK
 # ===============================
-def fallback_recommend(user_id, top_n=5):
+def fallback_recommend(user_id, top_n=5, borrowed_ids=None):
     print(f"[Fallback] Running TF-IDF fallback for user {user_id}, top_n={top_n}...")
 
-    borrowed = get_user_books(user_id)
+    borrowed = borrowed_ids if borrowed_ids is not None else get_user_books(user_id)
     if not borrowed:
         print(f"[Fallback] ⚠️  No borrow history for user {user_id} — returning empty")
         return []
@@ -366,7 +367,7 @@ def recommend_for_user(user_id, top_n=10, min_score=0.05, override_borrowed_ids=
     # ===========================
     if len(results) < top_n:
         print(f"[Recommend] Only {len(results)}/{top_n} recs so far — running TF-IDF fallback...")
-        fb = fallback_recommend(user_id, top_n)
+        fb = fallback_recommend(user_id, top_n, borrowed_ids=borrowed)
         fb_added = 0
         for r in fb:
             if r["id"] not in used:
@@ -385,30 +386,43 @@ def recommend_for_user(user_id, top_n=10, min_score=0.05, override_borrowed_ids=
 # ===============================
 # EVALUATION
 # ===============================
-def split_train_test(ratio=0.2):
-    print(f"[Eval] Splitting train/test with ratio={ratio}...")
-    data = pd.read_sql("SELECT user_id, book_id FROM borrows", engine)
-    print(f"[Eval] Loaded {len(data)} borrow records for evaluation")
+def build_eval_split(ratio=0.2, seed=42):
+    """Deterministic per-user split of distinct borrowed books.
+    Returns (train, test, train_ratings). train_ratings feeds train_cf()
+    so the collaborative model never sees the test books."""
+    print(f"[Eval] Building split (ratio={ratio}, seed={seed})...")
+    pairs = pd.read_sql(
+        "SELECT user_id, book_id, MAX(status = 'borrowed') AS is_out "
+        "FROM borrows GROUP BY user_id, book_id",
+        engine,
+    )
 
-    groups = defaultdict(list)
-
-    for _, r in data.iterrows():
-        groups[r["user_id"]].append(r["book_id"])
-
+    rng = random.Random(seed)
     train, test = defaultdict(list), defaultdict(list)
-
+    train_rows = []
     eligible = 0
-    for u, books in groups.items():
-        if len(books) < 5:
+
+    for u, grp in pairs.groupby("user_id"):
+        rows = grp.sort_values("book_id").to_dict("records")
+        if len(rows) < 5:
             continue
         eligible += 1
-        random.shuffle(books)
-        cut = int(len(books) * (1 - ratio))
-        train[u] = books[:cut]
-        test[u] = books[cut:]
+        rng.shuffle(rows)
+        cut = int(len(rows) * (1 - ratio))
 
-    print(f"[Eval] {eligible} users eligible for evaluation (≥5 borrows)")
-    return train, test
+        for r in rows[:cut]:
+            train[int(u)].append(int(r["book_id"]))
+            train_rows.append({
+                "user_id": int(u),
+                "book_id": int(r["book_id"]),
+                "value": 2 if r["is_out"] else 1,
+            })
+        for r in rows[cut:]:
+            test[int(u)].append(int(r["book_id"]))
+
+    train_ratings = pd.DataFrame(train_rows, columns=["user_id", "book_id", "value"])
+    print(f"[Eval] {eligible} users eligible (≥5 distinct books); {len(train_rows)} training records")
+    return train, test, train_ratings
 
 
 def precision_recall_at_k(user_id, train, test, k=3):
@@ -427,27 +441,37 @@ def precision_recall_at_k(user_id, train, test, k=3):
     return hits / k, hits / len(test_books)
 
 
-def evaluate(k=3):
-    print(f"[Eval] Starting evaluation at k={k}...")
-    train, test = split_train_test()
+def evaluate(k=3, seed=42):
+    global user_item_matrix, user_factors, item_factors
+    print(f"[Eval] Starting evaluation at k={k}, seed={seed}...")
 
+    train, test, train_ratings = build_eval_split(ratio=0.2, seed=seed)
+
+    saved = (user_item_matrix, user_factors, item_factors)
     p, r = [], []
+    try:
+        # Collaborative model is trained on TRAINING borrows only
+        user_item_matrix, user_factors, item_factors = train_cf(train_ratings)
 
-    for u in test.keys():
-        res = precision_recall_at_k(u, train, test, k)
-        if res:
-            p1, r1 = res
-            p.append(p1)
-            r.append(r1)
+        for u in test.keys():
+            res = precision_recall_at_k(u, train, test, k)
+            if res:
+                p1, r1 = res
+                p.append(p1)
+                r.append(r1)
+    finally:
+        # Restore the production model
+        user_item_matrix, user_factors, item_factors = saved
 
     if not p:
         print("[Eval] ⚠️  No users had enough data to evaluate")
-        return {"Precision@K": 0, "Recall@K": 0}
+        return {"Precision@K": 0, "Recall@K": 0, "Users_Evaluated": 0, "Seed": seed}
 
     result = {
-        "Precision@K": sum(p)/len(p),
-        "Recall@K": sum(r)/len(r),
-        "Users_Evaluated": len(p)
+        "Precision@K": sum(p) / len(p),
+        "Recall@K": sum(r) / len(r),
+        "Users_Evaluated": len(p),
+        "Seed": seed,
     }
     print(f"[Eval] Results: Precision@{k}={result['Precision@K']:.4f}, Recall@{k}={result['Recall@K']:.4f}, Users={result['Users_Evaluated']}")
     return result

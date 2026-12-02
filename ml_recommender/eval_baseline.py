@@ -1,21 +1,17 @@
-# eval_baseline.py - popularity baseline on the same split as /evaluate
-import random
+# eval_baseline.py - model vs popularity baseline on the SAME seeded split
 from collections import Counter
 import recommender as R
 
 K = 3
-random.seed(42)
-train, test = R.split_train_test(ratio=0.2)
+SEED = 42
 
-# Model (same scoring as /evaluate)
-mp, mr = [], []
-for u in test:
-    res = R.precision_recall_at_k(u, train, test, K)
-    if res:
-        mp.append(res[0])
-        mr.append(res[1])
+# One split for both the model and the baseline
+train, test, _ = R.build_eval_split(ratio=0.2, seed=SEED)
 
-# Popularity baseline, built from training data only
+# Model: trained on training borrows only (see R.evaluate)
+model = R.evaluate(k=K, seed=SEED)
+
+# Popularity baseline: most-borrowed books in the TRAINING data
 pop = Counter()
 for books in train.values():
     pop.update(books)
@@ -31,5 +27,6 @@ for u in test:
     bp.append(hits / K)
     br.append(hits / len(te))
 
-print(f"Model      Precision@{K} = {sum(mp)/len(mp):.4f}   Recall@{K} = {sum(mr)/len(mr):.4f}   users = {len(mp)}")
+print(f"\n=== Seed {SEED}, k={K} ===")
+print(f"Model      Precision@{K} = {model['Precision@K']:.4f}   Recall@{K} = {model['Recall@K']:.4f}   users = {model['Users_Evaluated']}")
 print(f"Popularity Precision@{K} = {sum(bp)/len(bp):.4f}   Recall@{K} = {sum(br)/len(br):.4f}   users = {len(bp)}")

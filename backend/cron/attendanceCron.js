@@ -10,7 +10,7 @@ const todayInTz = () =>
 // Close open attendance records from earlier days.
 // time_out stays NULL (the real exit time is unknown), but auto_closed = 1
 // marks the record as finished so it no longer shows as "Inside".
-export const closeStaleAttendance = async () => {
+export const closeStaleAttendance = async (io) => {
   const today = todayInTz();
 
   const [result] = await db.query(
@@ -25,16 +25,25 @@ export const closeStaleAttendance = async () => {
   console.log(
     `🕛 Attendance auto-close: ${result.affectedRows} record(s) closed (dates before ${today})`
   );
+
+  if (result.affectedRows > 0) {
+    io?.to("user_admins").emit("attendanceUpdate", {
+      action: "auto_closed",
+      count: result.affectedRows,
+      date: today,
+    });
+  }
+
   return result.affectedRows;
 };
 
 // Runs at 00:05 Manila time every day
-export const startAttendanceCron = () => {
+export const startAttendanceCron = (io) => {
   cron.schedule(
     "5 0 * * *",
     async () => {
       try {
-        await closeStaleAttendance();
+        await closeStaleAttendance(io);
       } catch (err) {
         console.error("❌ Attendance cron error:", err);
       }

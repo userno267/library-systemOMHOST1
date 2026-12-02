@@ -1,4 +1,4 @@
-// controllers/attendanceController.js
+// controllers/Attendancecontroller.js
 
 import db from "../db/db.js";
 
@@ -15,6 +15,7 @@ const todayInTz = () =>
 ═══════════════════════════════════════ */
 export const scanAttendance = async (req, res) => {
   const userId = req.user.id;
+  const io = req.app.get("io");
 
   try {
     const today = todayInTz();
@@ -33,6 +34,12 @@ export const scanAttendance = async (req, res) => {
          VALUES (?, NOW(), ?)`,
         [userId, today]
       );
+
+      io?.to("user_admins").emit("attendanceUpdate", {
+        action: "time_in",
+        userId,
+        date: today,
+      });
 
       return res.json({
         action: "time_in",
@@ -55,6 +62,12 @@ export const scanAttendance = async (req, res) => {
        WHERE id = ?`,
       [existing.id]
     );
+
+    io?.to("user_admins").emit("attendanceUpdate", {
+      action: "time_out",
+      userId,
+      date: today,
+    });
 
     return res.json({
       action: "time_out",

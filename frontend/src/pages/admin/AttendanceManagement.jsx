@@ -1,6 +1,7 @@
 // src/pages/admin/AttendanceManagement.jsx
 import { useEffect, useState } from "react";
 import AdminSidebar from "../../components/AdminSidebar";
+import socket from "../../socket";
 
 // ── SVG Icons ─────────────────────────────────────────────────────────────────
 const Icons = {
@@ -60,6 +61,22 @@ export default function AttendanceManagement() {
   useEffect(() => { fetchStats(); }, []);
   useEffect(() => { setPage(1); fetchAttendance(1); }, [search, date]);
   useEffect(() => { fetchAttendance(page); }, [page]);
+
+  /* ── Live updates via socket ── */
+  useEffect(() => {
+    if (!token) return;
+    if (!socket.connected) socket.connect();
+    socket.auth = { token };
+    socket.emit("join", "admins");
+
+    const onAttendanceUpdate = () => {
+      fetchStats();
+      fetchAttendance(page);
+    };
+
+    socket.on("attendanceUpdate", onAttendanceUpdate);
+    return () => socket.off("attendanceUpdate", onAttendanceUpdate);
+  }, [page, search, date]);
 
   /* ── Formatters ── */
   const formatTime = (dt) => {

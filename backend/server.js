@@ -176,8 +176,7 @@ const io = new Server(server, {
 app.set("io", io);
 startNotificationCron(io);
 startRecommendationCron();
-startAttendanceCron();
-/* ===========================
+startAttendanceCron(io);/* ===========================
    Socket Events
 =========================== */
 io.on("connection", (socket) => {

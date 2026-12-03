@@ -47,6 +47,25 @@ export default function ScanQR() {
           return;
         }
 
+        /* ── COPY QR (sticker on one physical copy) → its book page ── */
+        if (decodedText.startsWith("COPY:")) {
+          const code = decodedText.slice(5);
+          scanner.clear().catch(() => {});
+          try {
+            const res = await fetch(
+              `${baseURL}/api/copies/lookup/${encodeURIComponent(code)}`,
+              { headers: { Authorization: `Bearer ${token}`, "ngrok-skip-browser-warning": "true" } }
+            );
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.message || "Copy not found");
+            navigate(`/books/${data.book_id}`);
+          } catch (err) {
+            setAttendanceError(err.message || "Copy not found");
+            setScanning(false);
+          }
+          return;
+        }
+
         /* ── ATTENDANCE QR ── */
         if (decodedText.startsWith("ATTENDANCE:")) {
           // Stop scanner so it doesn't fire twice

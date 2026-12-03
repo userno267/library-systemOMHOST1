@@ -35,6 +35,7 @@ export default function QRBorrowStation() {
 
   const [resolvedUser, setResolvedUser] = useState(null);
   const [resolvedBook, setResolvedBook] = useState(null);
+  const [resolvedCopy, setResolvedCopy] = useState(null); // exact copy when a COPY: sticker is scanned
   const [status, setStatus]             = useState(STATUS.IDLE);
   const [message, setMessage]           = useState("");
   const [wrongScan, setWrongScan]       = useState("");
@@ -50,14 +51,15 @@ export default function QRBorrowStation() {
       scannerRef.current = null;
     }
 
+    const prefixes = [].concat(expectedPrefix);
     const scanner = new Html5QrcodeScanner(divId, { fps: 10, qrbox: 220 }, false);
 
     scanner.render(
       (decodedText) => {
-        if (!decodedText.startsWith(expectedPrefix)) {
-          const expected = expectedPrefix === "USER:" ? "student" : "book";
+        if (!prefixes.some((p) => decodedText.startsWith(p))) {
+          const expected = prefixes[0] === "USER:" ? "student" : "book";
           const got      = decodedText.startsWith("USER:") ? "student"
-                         : decodedText.startsWith("BOOK:") ? "book"
+                         : (decodedText.startsWith("BOOK:") || decodedText.startsWith("COPY:")) ? "book"
                          : "unknown";
 
           setWrongScan(`That's a ${got} QR. Please scan a ${expected} QR.`);
@@ -93,7 +95,7 @@ export default function QRBorrowStation() {
 
   useEffect(() => {
     if (status === STATUS.USER_SCANNED) {
-      setTimeout(() => startScanner("book-reader", "BOOK:", handleBookScanned), 300);
+      setTimeout(() => startScanner("book-reader", ["COPY:", "BOOK:"], handleBookScanned), 300);
     }
   }, [status]);
 
@@ -122,22 +124,39 @@ export default function QRBorrowStation() {
     }
   };
 
+  // Accepts a per-copy sticker (COPY:LIB-000041) or an older book QR (BOOK:7)
   const handleBookScanned = async (raw) => {
-    const bookId = raw.split(":")[1];
-
-    if (!bookId || isNaN(bookId)) {
-      setMessage("Invalid book QR");
-      setStatus(STATUS.ERROR);
-      return;
-    }
+    const sep  = raw.indexOf(":");
+    const kind = raw.slice(0, sep);
+    const code = raw.slice(sep + 1);
 
     try {
-      const url  = `${baseURL}/api/books/${bookId}`;
-      const res  = await fetch(url, { headers });
+      let bookId = code;
+      let copy   = null;
+
+      if (kind === "COPY") {
+        const cRes  = await fetch(`${baseURL}/api/copies/lookup/${encodeURIComponent(code)}`, { headers });
+        const cData = await cRes.json();
+        if (!cRes.ok) throw new Error(cData.message || "Copy not found");
+        if (cData.status !== "available") {
+          throw new Error(`Copy ${cData.accession_no} is not available (${cData.status})`);
+        }
+        copy   = cData;
+        bookId = cData.book_id;
+      }
+
+      if (!bookId || isNaN(bookId)) {
+        setMessage("Invalid book QR");
+        setStatus(STATUS.ERROR);
+        return;
+      }
+
+      const res  = await fetch(`${baseURL}/api/books/${bookId}`, { headers });
       const data = await res.json();
 
       if (!res.ok) throw new Error(data.message || "Book not found");
 
+      setResolvedCopy(copy);
       setResolvedBook(data);
       setMessage("");
       setStatus(STATUS.REVIEW);
@@ -163,7 +182,11 @@ export default function QRBorrowStation() {
       const res = await fetch(url, {
         method: "POST",
         headers,
-        body: JSON.stringify({ user_id: currentUser.id, book_id: resolvedBook.id }),
+        body: JSON.stringify({
+          user_id: currentUser.id,
+          book_id: resolvedBook.id,
+          accession_no: resolvedCopy?.accession_no || undefined,
+        }),
       });
 
       const data = await res.json();
@@ -189,6 +212,7 @@ export default function QRBorrowStation() {
     }
     setResolvedUser(null);
     setResolvedBook(null);
+    setResolvedCopy(null);
     setMessage("");
     setWrongScan("");
     setStatus(STATUS.IDLE);
@@ -282,7 +306,11 @@ export default function QRBorrowStation() {
               <div className="qbs-resolved-icon"><Icons.Book /></div>
               <div>
                 <strong>{resolvedBook.title}</strong>
-                <p>{resolvedBook.copies ?? 0} available</p>
+                <p>
+                  {resolvedCopy
+                    ? `Copy ${resolvedCopy.accession_no}`
+                    : `${resolvedBook.copies ?? 0} available`}
+                </p>
               </div>
             </div>
           )}
@@ -307,6 +335,11 @@ export default function QRBorrowStation() {
                   <Icons.Book />
                   <strong>{resolvedBook?.title}</strong>
                 </div>
+                {resolvedCopy && (
+                  <p style={{ margin: "4px 0 0", fontFamily: "'IBM Plex Mono', monospace", fontSize: "0.78rem" }}>
+                    Copy {resolvedCopy.accession_no} (#{resolvedCopy.copy_no})
+                  </p>
+                )}
               </div>
 
               <div className="qbs-button-group">

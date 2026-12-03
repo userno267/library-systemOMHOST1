@@ -223,7 +223,7 @@ export default function AddBook() {
                 </select>
               </Field>
               {form.type === "physical" && (
-                <Field label="Number of Copies">
+                <Field label="Number of Copies (each gets its own accession no.)">
                   <input className="ab-input ab-mono" type="number" name="copies" value={form.copies} min="1" onChange={handleChange} />
                 </Field>
               )}

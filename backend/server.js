@@ -24,6 +24,7 @@ import { startNotificationCron } from "./cron/notificationCron.js";
 import supportChatRoutes from "./routes/supportChatRoutes.js";
 import wishlistRoutes from "./routes/wishlistRoutes.js";
 import attendanceRoutes from "./routes/Attendanceroutes.js";
+import copyRoutes from "./routes/copyRoutes.js";
 import { startAttendanceCron } from "./cron/attendanceCron.js";
 import fineRoutes from "./routes/fineRoutes.js";
 import { startRecommendationCron } from "./cron/recommendationCron.js";
@@ -129,6 +130,7 @@ app.get("/api/proxy-image", (req, res) => {
 app.use("/api/fines", fineRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/books", bookRoutes);
+app.use("/api/copies", copyRoutes);
 app.use("/api/genres", genreRoutes);
 app.use("/api/categories", categoryRoutes);
 app.use("/api", borrowRoutes);

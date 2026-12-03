@@ -51,44 +51,47 @@ export const checkWishlist = async (req, res) => {
 // Notify users when a book becomes available
 export const notifyWishlistUsers = async (book_id, io) => {
   try {
-    // Get users who wishlisted this book
     const [users] = await db.query(
       `SELECT user_id FROM wishlist WHERE book_id = ?`,
       [book_id]
     );
-
     if (users.length === 0) return;
 
-    // Get book title
     const [[book]] = await db.query(
       `SELECT title FROM books WHERE id = ?`,
       [book_id]
     );
+    if (!book) return;
 
     for (const u of users) {
-      // Insert notification
-      const [result] = await db.query(
-        `INSERT INTO notifications (user_id, title, message, type)
-         VALUES (?, ?, ?, 'wishlist')`,
-        [u.user_id, "Book Available", `"${book.title}" is now available`,]
-      );
+      // One failing student must not stop the others
+      try {
+        const message = `"${book.title}" is now available`;
 
-      // Emit Socket.IO
-      io.to(`user_${u.user_id}`).emit("newNotification", {
-        id: result.insertId,
-        user_id: u.user_id,
-        title: "Book Available",
-        message: `"${book.title}" is now available`,
-        type: "wishlist",
-        is_read: false,
-        created_at: new Date()
-      });
+        const [result] = await db.query(
+          `INSERT INTO notifications (user_id, title, message, type)
+           VALUES (?, ?, ?, 'wishlist')`,
+          [u.user_id, "Book Available", message]
+        );
 
-      // Remove from wishlist after notifying
-      await db.query(`DELETE FROM wishlist WHERE user_id = ? AND book_id = ?`, [
-        u.user_id,
-        book_id
-      ]);
+        io?.to(`user_${u.user_id}`).emit("newNotification", {
+          id: result.insertId,
+          user_id: u.user_id,
+          title: "Book Available",
+          message,
+          type: "wishlist",
+          is_read: false,
+          created_at: new Date()
+        });
+
+        // Remove from wishlist after notifying
+        await db.query(
+          `DELETE FROM wishlist WHERE user_id = ? AND book_id = ?`,
+          [u.user_id, book_id]
+        );
+      } catch (err) {
+        console.error(`Wishlist notify failed for user ${u.user_id}:`, err.message);
+      }
     }
   } catch (err) {
     console.error("Wishlist notification error:", err);

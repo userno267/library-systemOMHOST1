@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import axios from "axios";
 import { useParams, useNavigate } from "react-router-dom";
 import AdminSidebar from "../../components/AdminSidebar";
+import CopiesPanel from "../../components/CopiesPanel";
 
 // ── SVG Icons ─────────────────────────────────────────────────────────────────
 const Icons = {
@@ -169,6 +170,13 @@ export default function ViewBook() {
                 <MetaRow label="Call Number"     value={book.call_number} />
               </div>
             </SectionCard>
+
+            {/* Individual copies (physical books) */}
+            {book.type === "physical" && (
+              <SectionCard icon={<Icons.Tag />} title="Copies & Accession Numbers">
+                <CopiesPanel bookId={book.id} />
+              </SectionCard>
+            )}
 
             {/* Description */}
             <SectionCard icon={<Icons.Book />} title="Description">

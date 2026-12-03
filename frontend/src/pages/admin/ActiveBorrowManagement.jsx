@@ -371,6 +371,11 @@ export default function ActiveBorrowManagement() {
                       </td>
                       <td>
                         <span className="abm-book-title">{b.title}</span>
+                        {b.accession_no && (
+                          <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: "0.72rem", color: "#5C5546", marginTop: 2 }}>
+                            {b.accession_no} · Copy #{b.copy_no}
+                          </div>
+                        )}
                       </td>
                       <td>{formatDueDate(b.due_date)}</td>
                       <td><StatusBadge status={b.status} /></td>

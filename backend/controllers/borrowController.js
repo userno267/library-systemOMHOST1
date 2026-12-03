@@ -1,5 +1,14 @@
 import db from "../db/db.js";
-import { notifyWishlistUsers } from "./wishlistController.js"; // ✅ add this
+import { notifyWishlistUsers } from "./wishlistController.js";
+import {
+  CopyError,
+  sendError,
+  withTransaction,
+  assignCopy,
+  releaseCopy,
+  countAvailable,
+  syncStock,
+} from "../services/copyService.js";
 
 const TZ = process.env.REPORT_TZ || "Asia/Manila";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -158,7 +167,7 @@ export const getBorrowHistoryByUser = async (req, res) => {
   }
 };
 export const adminBorrowBook = async (req, res) => {
-  const { user_id, book_id } = req.body;
+  const { user_id, book_id, accession_no } = req.body;
   const io = req.app.get("io");
 
   try {
@@ -166,49 +175,40 @@ export const adminBorrowBook = async (req, res) => {
       return res.status(400).json({ message: "Missing user or book" });
     }
 
-    const [[book]] = await db.query(
-      "SELECT * FROM books WHERE id = ?",
-      [book_id]
-    );
-
-    if (!book) return res.status(404).json({ message: "Book not found" });
-
-    const [[active]] = await db.query(
-      `SELECT * FROM borrows 
-       WHERE user_id = ? AND book_id = ? AND returned_at IS NULL AND status <> 'rejected'`,
-      [user_id, book_id]
-    );
-
-    if (active) {
-      return res.status(400).json({ message: "Already borrowed" });
-    }
-
-    if (book.type === "physical" && book.copies <= 0) {
-      return res.status(400).json({ message: "Out of stock" });
-    }
-
-    const dueDate = new Date();
-    dueDate.setDate(dueDate.getDate() + 3);
-
-    // ✅ FIX: set status directly to 'borrowed'
-    await db.query(
-      `INSERT INTO borrows (user_id, book_id, due_date, status)
-       VALUES (?, ?, ?, 'borrowed')`,
-      [user_id, book_id, dueDate]
-    );
-
-    // update stock
-    if (book.type === "physical") {
-      const newCopies = book.copies - 1;
-      const status = newCopies === 0 ? "unavailable" : "available";
-
-      await db.query(
-        "UPDATE books SET copies=?, status=? WHERE id=?",
-        [newCopies, status, book_id]
+    const result = await withTransaction(async (conn) => {
+      const [[book]] = await conn.query(
+        "SELECT * FROM books WHERE id = ? FOR UPDATE",
+        [book_id]
       );
-    }
+      if (!book) throw new CopyError("Book not found", 404);
 
-    // socket
+      const [[active]] = await conn.query(
+        `SELECT id FROM borrows
+         WHERE user_id = ? AND book_id = ? AND returned_at IS NULL AND status <> 'rejected'`,
+        [user_id, book_id]
+      );
+      if (active) throw new CopyError("Already borrowed");
+
+      // Physical books: take a specific copy (scanned) or the next free one
+      let copy = null;
+      if (book.type === "physical") {
+        copy = await assignCopy(conn, book_id, accession_no);
+      }
+
+      const dueDate = new Date();
+      dueDate.setDate(dueDate.getDate() + 3);
+
+      await conn.query(
+        `INSERT INTO borrows (user_id, book_id, copy_id, due_date, status)
+         VALUES (?, ?, ?, ?, 'borrowed')`,
+        [user_id, book_id, copy ? copy.id : null, dueDate]
+      );
+
+      if (book.type === "physical") await syncStock(conn, book_id);
+
+      return { accession_no: copy ? copy.accession_no : null };
+    });
+
     io.to(`user_${user_id}`).emit("borrowUpdate", {
       bookId: book_id,
       action: "borrowed",
@@ -222,11 +222,10 @@ export const adminBorrowBook = async (req, res) => {
       message: `Admin borrowed book for user ${user_id}`
     });
 
-    res.json({ message: "Admin borrow success" });
+    res.json({ message: "Admin borrow success", accession_no: result.accession_no });
 
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Admin borrow failed" });
+    sendError(res, err, "Admin borrow failed");
   }
 };
 
@@ -235,6 +234,7 @@ export const adminBorrowBook = async (req, res) => {
    - status=returned → returned books only, limited to one day
      (?date=YYYY-MM-DD, defaults to today in REPORT_TZ / Asia/Manila)
    - any other status / no status → unchanged (books still out)
+   - each row includes the copy's accession_no / copy_no
 =========================== */
 export const getActiveBorrows = async (req, res) => {
   const { page = 1, limit = 10, search = "", status = "", date = "" } = req.query;
@@ -290,10 +290,13 @@ export const getActiveBorrows = async (req, res) => {
         b.status,
         u.full_name,
         u.lrn,
-        bk.title
+        bk.title,
+        bc.accession_no,
+        bc.copy_no
       FROM borrows b
       JOIN users u ON u.id = b.user_id
       JOIN books bk ON bk.id = b.book_id
+      LEFT JOIN book_copies bc ON bc.id = b.copy_id
       ${where}
       ORDER BY ${orderBy}
       LIMIT ? OFFSET ?
@@ -328,75 +331,69 @@ export const getActiveBorrows = async (req, res) => {
 };
 
 export const adminReturnBook = async (req, res) => {
-  const { borrow_id } = req.body;
+  // condition (optional): "available" (default) | "damaged" | "lost"
+  const { borrow_id, condition } = req.body;
   const io = req.app.get("io");
 
   try {
-    // 1. Get borrow record
-    const [[borrow]] = await db.query(
-      `SELECT * FROM borrows WHERE id = ? AND returned_at IS NULL AND status <> 'rejected'`,
-      [borrow_id]
-    );
+    const result = await withTransaction(async (conn) => {
+      // 1. Get borrow record
+      const [[borrow]] = await conn.query(
+        `SELECT * FROM borrows
+         WHERE id = ? AND returned_at IS NULL AND status <> 'rejected' FOR UPDATE`,
+        [borrow_id]
+      );
+      if (!borrow) throw new CopyError("No active borrow found");
 
-    if (!borrow) {
-      return res.status(400).json({ message: "No active borrow found" });
-    }
+      const [[book]] = await conn.query(
+        `SELECT id, type, copies, title FROM books WHERE id = ?`,
+        [borrow.book_id]
+      );
+      if (!book) throw new CopyError("Book not found", 404);
 
-    const userId = borrow.user_id;
-    const bookId = borrow.book_id;
-
-    // 2. Mark as returned
-    await db.query(
-      `UPDATE borrows 
-       SET returned_at = NOW(), status = 'returned' 
-       WHERE id = ?`,
-      [borrow_id]
-    );
-
-    // 3. Get book info
-    const [[book]] = await db.query(
-      `SELECT id, type, copies, title FROM books WHERE id = ?`,
-      [bookId]
-    );
-
-    if (!book) {
-      return res.status(404).json({ message: "Book not found" });
-    }
-
-    // 4. Update copies (ONLY for physical books)
-    let newCopies = book.copies;
-
-    if (book.type === "physical") {
-      newCopies = book.copies + 1;
-
-      await db.query(
-        `UPDATE books 
-         SET copies = ?, status = 'available' 
-         WHERE id = ?`,
-        [newCopies, bookId]
+      // 2. Mark as returned
+      await conn.query(
+        `UPDATE borrows SET returned_at = NOW(), status = 'returned' WHERE id = ?`,
+        [borrow_id]
       );
 
-      // 5. Wishlist notification trigger
-      if (book.copies === 0 && newCopies > 0) {
-        await notifyWishlistUsers(bookId, io);
+      // 3. Put the exact copy back (physical books only)
+      let newCopies = book.copies;
+      let notify = false;
+
+      if (book.type === "physical") {
+        const before = await countAvailable(conn, book.id);
+
+        if (borrow.copy_id) {
+          await releaseCopy(conn, borrow.copy_id, condition);
+        } else {
+          console.warn(`Borrow ${borrow.id} has no copy_id (loan from before the copy migration)`);
+        }
+
+        newCopies = await syncStock(conn, book.id);
+        notify = before === 0 && newCopies > 0;
       }
-    }
 
-    // 6. SOCKET EVENTS (ADMIN + USER)
+      return { borrow, book, newCopies, notify };
+    });
 
-    // user room
-    io.to(`user_${userId}`).emit("borrowUpdate", {
-      bookId,
+    const { borrow, book, newCopies, notify } = result;
+
+    // 4. Wishlist notification trigger (copies went from none to some)
+    if (notify) await notifyWishlistUsers(book.id, io);
+
+    // 5. SOCKET EVENTS (ADMIN + USER)
+    io.to(`user_${borrow.user_id}`).emit("borrowUpdate", {
+      bookId: book.id,
       action: "returned",
       message: `You returned "${book.title}"`
     });
 
-    // admin room
     io.to("user_admins").emit("borrowUpdate", {
-      bookId,
-      userId,
+      bookId: book.id,
+      userId: borrow.user_id,
       action: "returned",
-      message: `User ${userId} returned "${book.title}"`
+      message: `User ${borrow.user_id} returned "${book.title}"`
     });
 
     return res.json({
@@ -404,115 +401,117 @@ export const adminReturnBook = async (req, res) => {
       newCopies
     });
   } catch (err) {
-    console.error("ADMIN RETURN ERROR:", err);
-    res.status(500).json({ message: "Return failed" });
+    sendError(res, err, "Return failed");
   }
 };
+
 export const approveBorrow = async (req, res) => {
-  const { borrow_id } = req.body;
+  // accession_no (optional): approve with a specific scanned copy
+  const { borrow_id, accession_no } = req.body;
   const io = req.app.get("io");
 
   try {
-    const [[borrow]] = await db.query(
-      `SELECT * FROM borrows WHERE id=? AND status='pending_borrow'`,
-      [borrow_id]
-    );
-
-    if (!borrow) {
-      return res.status(400).json({ message: "Invalid request" });
-    }
-
-    // ✅ CHECK UNPAID FINES
-    const [[{ unpaidFines }]] = await db.query(
-      `SELECT COALESCE(SUM(amount), 0) AS unpaidFines
-       FROM fines
-       WHERE user_id = ? AND status = 'unpaid'`,
-      [borrow.user_id]
-    );
-
-    if (unpaidFines > 0) {
-      return res.status(400).json({ 
-        message: `User has an unpaid fine of ₱${unpaidFines}. Fine must be paid before approving.`,
-        hasFine: true,
-        fineAmount: unpaidFines
-      });
-    }
-
-    const [[book]] = await db.query(
-      `SELECT * FROM books WHERE id=?`,
-      [borrow.book_id]
-    );
-
-    if (book.type === "physical" && book.copies <= 0) {
-      return res.status(400).json({ message: "Out of stock" });
-    }
-
-    await db.query(
-      `UPDATE borrows SET status='borrowed' WHERE id=?`,
-      [borrow_id]
-    );
-
-    if (book.type === "physical") {
-      const newCopies = book.copies - 1;
-      const status = newCopies === 0 ? "unavailable" : "available";
-      await db.query(
-        `UPDATE books SET copies=?, status=? WHERE id=?`,
-        [newCopies, status, book.id]
+    const result = await withTransaction(async (conn) => {
+      const [[borrow]] = await conn.query(
+        `SELECT * FROM borrows WHERE id=? AND status='pending_borrow' FOR UPDATE`,
+        [borrow_id]
       );
-    }
+      if (!borrow) throw new CopyError("Invalid request");
 
-    io.to(`user_${borrow.user_id}`).emit("borrowUpdate", {
-      bookId: book.id,
+      // ✅ CHECK UNPAID FINES
+      const [[{ unpaidFines }]] = await conn.query(
+        `SELECT COALESCE(SUM(amount), 0) AS unpaidFines
+         FROM fines
+         WHERE user_id = ? AND status = 'unpaid'`,
+        [borrow.user_id]
+      );
+      if (unpaidFines > 0) {
+        throw new CopyError(
+          `User has an unpaid fine of ₱${unpaidFines}. Fine must be paid before approving.`,
+          400,
+          { hasFine: true, fineAmount: unpaidFines }
+        );
+      }
+
+      const [[book]] = await conn.query(
+        `SELECT * FROM books WHERE id=? FOR UPDATE`,
+        [borrow.book_id]
+      );
+      if (!book) throw new CopyError("Book not found", 404);
+
+      let copy = null;
+      if (book.type === "physical") {
+        copy = await assignCopy(conn, book.id, accession_no);
+      }
+
+      await conn.query(
+        `UPDATE borrows SET status='borrowed', copy_id=? WHERE id=?`,
+        [copy ? copy.id : null, borrow_id]
+      );
+
+      if (book.type === "physical") await syncStock(conn, book.id);
+
+      return { borrow, book, accession_no: copy ? copy.accession_no : null };
+    });
+
+    io.to(`user_${result.borrow.user_id}`).emit("borrowUpdate", {
+      bookId: result.book.id,
       action: "approved",
       message: "Borrow approved"
     });
 
-    res.json({ message: "Borrow approved" });
+    res.json({ message: "Borrow approved", accession_no: result.accession_no });
 
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Error approving borrow" });
+    sendError(res, err, "Error approving borrow");
   }
 };
+
 export const approveReturn = async (req, res) => {
-  const { borrow_id } = req.body;
+  // condition (optional): "available" (default) | "damaged" | "lost"
+  const { borrow_id, condition } = req.body;
   const io = req.app.get("io");
 
   try {
-    const [[borrow]] = await db.query(
-      `SELECT * FROM borrows WHERE id=? AND status='pending_return'`,
-      [borrow_id]
-    );
+    const result = await withTransaction(async (conn) => {
+      const [[borrow]] = await conn.query(
+        `SELECT * FROM borrows WHERE id=? AND status='pending_return' FOR UPDATE`,
+        [borrow_id]
+      );
+      if (!borrow) throw new CopyError("Invalid request");
 
-    if (!borrow) {
-      return res.status(400).json({ message: "Invalid request" });
-    }
+      const [[book]] = await conn.query(
+        `SELECT * FROM books WHERE id=?`,
+        [borrow.book_id]
+      );
+      if (!book) throw new CopyError("Book not found", 404);
 
-    const [[book]] = await db.query(
-      `SELECT * FROM books WHERE id=?`,
-      [borrow.book_id]
-    );
-
-    await db.query(
-      `UPDATE borrows 
-       SET status='returned', returned_at=NOW() 
-       WHERE id=?`,
-      [borrow_id]
-    );
-
-    if (book.type === "physical") {
-      const newCopies = book.copies + 1;
-
-      await db.query(
-        `UPDATE books SET copies=?, status='available' WHERE id=?`,
-        [newCopies, book.id]
+      await conn.query(
+        `UPDATE borrows SET status='returned', returned_at=NOW() WHERE id=?`,
+        [borrow_id]
       );
 
-      // ✅ Wishlist notification
-      if (book.copies === 0 && newCopies > 0) {
-        await notifyWishlistUsers(book.id, io);
+      let notify = false;
+      if (book.type === "physical") {
+        const before = await countAvailable(conn, book.id);
+
+        if (borrow.copy_id) {
+          await releaseCopy(conn, borrow.copy_id, condition);
+        } else {
+          console.warn(`Borrow ${borrow.id} has no copy_id (loan from before the copy migration)`);
+        }
+
+        const after = await syncStock(conn, book.id);
+        notify = before === 0 && after > 0;
       }
-    }
+
+      return { borrow, book, notify };
+    });
+
+    const { borrow, book, notify } = result;
+
+    // ✅ Wishlist notification
+    if (notify) await notifyWishlistUsers(book.id, io);
 
     io.to(`user_${borrow.user_id}`).emit("borrowUpdate", {
       bookId: book.id,
@@ -530,8 +529,7 @@ export const approveReturn = async (req, res) => {
     res.json({ message: "Return approved" });
 
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Error approving return" });
+    sendError(res, err, "Error approving return");
   }
 };
 

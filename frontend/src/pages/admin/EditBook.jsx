@@ -123,7 +123,7 @@ export default function EditBook() {
           author:              b.author              || "",
           description:         b.description         || "",
           type:                b.type                || "physical",
-          copies:              b.copies              || 1,
+          copies:              b.total_copies ?? b.copies ?? 1,
           isbn:                b.isbn                || "",
           publisher:           b.publisher           || "",
           copyright_date:      b.copyright_date      || "",
@@ -270,7 +270,7 @@ export default function EditBook() {
                     </select>
                   </Field>
                   {form.type === "physical" && (
-                    <Field label="Number of Copies">
+                    <Field label="Total Copies (each gets its own accession no.)">
                       <input className="ab-input ab-mono" type="number" name="copies" value={form.copies} min="1" onChange={handleChange} />
                     </Field>
                   )}

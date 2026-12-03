@@ -5,6 +5,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import crypto from "crypto";
 import QRCode from "qrcode";
+import { createCopies } from "../services/copyService.js";
 import db from "../db/db.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -254,6 +255,11 @@ export const uploadBooksZip = async (req, res) => {
         );
 
         const bookId = result.insertId;
+
+        /* ===== INDIVIDUAL COPIES (unique accession numbers) ===== */
+        if (type !== "digital" && finalCopies > 0) {
+          await createCopies(db, bookId, finalCopies);
+        }
 
         /* ===== QR ===== */
         const qr = await QRCode.toDataURL(`BOOK:${bookId}`, {

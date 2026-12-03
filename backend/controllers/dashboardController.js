@@ -365,7 +365,7 @@ export const generateMLInsight = async (req, res) => {
       bookHeat
     });
 
-    // ── Try Groq only for the descriptive text ──
+    // ── Try Groq only if data is rich enough to be worth it ──
     // Send an ultra-minimal prompt to stay well under the 6000 TPM limit
     let parsed = null;
 
@@ -422,10 +422,9 @@ Rules: subjectInsights max 3, hotBooks max 3, recommendations max 3.`;
 /* ================= BUILT-IN INSIGHT BUILDER ================= */
 // Generates meaningful insight text from raw data without needing an LLM.
 // This is the guaranteed fallback and also pre-fills atRiskStudents always.
-// NOTE: monthlyVolume here is COMPLETE months only (current month excluded).
 function buildInsightFromData({ forecast, monthlyVolume, dowPattern, subjectDemand, overdueRisk, bookHeat }) {
 
-  // Forecast summary
+  // Forecast summary (monthlyVolume = complete months only)
   const n = monthlyVolume?.length || 0;
   const last = monthlyVolume?.[n - 1];
   const prev = monthlyVolume?.[n - 2];

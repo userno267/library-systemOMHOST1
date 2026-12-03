@@ -2,6 +2,8 @@ import db from "../db/db.js";
 import QRCode from "qrcode";
 import PDFDocument from "pdfkit";
 import { toPublicPath } from "../middleware/upload.js";
+import { createCopies, countAvailable, syncStock } from "../services/copyService.js";
+import { notifyWishlistUsers } from "./wishlistController.js";
 
 /* ===========================
    ADD BOOK WITH QR (ID BASED)
@@ -15,6 +17,8 @@ export const bulkDeleteBooks = async (req, res) => {
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ message: "No IDs provided" });
     }
+
+    await db.query(`DELETE FROM book_copies WHERE book_id IN (?)`, [ids]);
 
     await db.query(
       `DELETE FROM books WHERE id IN (?)`,
@@ -92,6 +96,11 @@ export const addBook = async (req, res) => {
     );
 
     const bookId = result.insertId;
+
+    /* ---------- CREATE INDIVIDUAL COPIES (unique accession numbers) ---------- */
+    if (type !== "digital" && finalCopies > 0) {
+      await createCopies(db, bookId, finalCopies);
+    }
 
     /* ---------- GENERATE QR TEXT ---------- */
     // Network-independent content
@@ -370,6 +379,7 @@ export const getBookById = async (req, res) => {
         description,
         type,
         copies,
+        (SELECT COUNT(*) FROM book_copies bc WHERE bc.book_id = books.id) AS total_copies,
         isbn,
         publisher,
         copyright_date,
@@ -469,8 +479,54 @@ export const updateBook = async (req, res) => {
     if (!existing.length)
       return res.status(404).json({ message: "Book not found" });
 
-    const finalCopies =
-      type === "digital" ? 0 : Number(copies || 0);
+    /* ---------- COPIES ----------
+       The "copies" field is the TOTAL number of physical copies.
+       Add or remove individual copy rows to match it. Only copies that are
+       on the shelf can be removed (not borrowed, lost or damaged ones). */
+    let finalCopies = 0;
+    let wishlistTrigger = false;
+
+    if (type !== "digital") {
+      const availableBefore = await countAvailable(db, id);
+
+      // No "copies" value sent -> leave the copy rows alone
+      const [[{ currentTotal }]] = await db.query(
+        "SELECT COUNT(*) AS currentTotal FROM book_copies WHERE book_id = ?",
+        [id]
+      );
+      const hasTarget = copies !== undefined && copies !== null && copies !== "";
+      const target = hasTarget ? Math.max(0, Number(copies)) : Number(currentTotal);
+
+      const [[{ total }]] = await db.query(
+        "SELECT COUNT(*) AS total FROM book_copies WHERE book_id = ?",
+        [id]
+      );
+
+      if (target > total) {
+        await createCopies(db, id, target - total);
+      } else if (target < total) {
+        const toRemove = total - target;
+        const [removable] = await db.query(
+          `SELECT id FROM book_copies
+           WHERE book_id = ? AND status = 'available'
+           ORDER BY copy_no DESC LIMIT ?`,
+          [id, toRemove]
+        );
+
+        if (removable.length < toRemove) {
+          return res.status(400).json({
+            message: `Cannot reduce to ${target} copies: only ${removable.length} of the ${toRemove} copies to remove are on the shelf. The rest are borrowed, lost or damaged.`,
+          });
+        }
+
+        await db.query("DELETE FROM book_copies WHERE id IN (?)", [
+          removable.map((r) => r.id),
+        ]);
+      }
+
+      finalCopies = await countAvailable(db, id);
+      wishlistTrigger = availableBefore === 0 && finalCopies > 0;
+    }
 
     const status =
       type === "digital" || finalCopies > 0
@@ -522,6 +578,11 @@ export const updateBook = async (req, res) => {
       );
     }
 
+    // Restocked from zero: tell students who wishlisted it
+    if (wishlistTrigger) {
+      await notifyWishlistUsers(id, req.app.get("io"));
+    }
+
     req.app.get("io").emit("booksUpdated");
 
     res.json({ success: true });
@@ -537,6 +598,8 @@ export const updateBook = async (req, res) => {
 export const deleteBook = async (req, res) => {
   try {
     const { id } = req.params;
+
+    await db.query("DELETE FROM book_copies WHERE book_id=?", [id]);
 
     await db.query(
       "DELETE FROM books WHERE id=?",
@@ -663,11 +726,10 @@ export const printQRCodes = async (req, res) => {
     let currentIndex = 0;
 
     for (const item of books) {
-      const { bookId, copiesToPrint } = item;
-      if (!copiesToPrint || copiesToPrint <= 0) continue;
+      const { bookId, copiesToPrint, copyIds } = item;
 
       const [rows] = await db.query(
-        `SELECT id, title, volume, call_number, qr_code_text
+        `SELECT id, title, volume, call_number
          FROM books
          WHERE id = ?`,
         [bookId]
@@ -678,13 +740,37 @@ export const printQRCodes = async (req, res) => {
       const title =
         book.title.length > 30 ? book.title.substring(0, 27) + "..." : book.title;
 
-      let imgBuffer = null;
-      if (book.qr_code_text) {
-        const base64Data = book.qr_code_text.replace(/^data:image\/png;base64,/, "");
-        imgBuffer = Buffer.from(base64Data, "base64");
+      /* Every sticker is a different physical copy with its own QR:
+         - copyIds given     -> exactly those copies (reprint one label)
+         - copiesToPrint = N -> the first N copies of the book */
+      let copies;
+      if (Array.isArray(copyIds) && copyIds.length) {
+        [copies] = await db.query(
+          `SELECT id, accession_no, copy_no
+           FROM book_copies
+           WHERE book_id = ? AND id IN (?)
+           ORDER BY copy_no`,
+          [bookId, copyIds]
+        );
+      } else {
+        if (!copiesToPrint || copiesToPrint <= 0) continue;
+        [copies] = await db.query(
+          `SELECT id, accession_no, copy_no
+           FROM book_copies
+           WHERE book_id = ? AND status <> 'lost'
+           ORDER BY copy_no
+           LIMIT ?`,
+          [bookId, Number(copiesToPrint)]
+        );
       }
+      if (!copies.length) continue;
 
-      for (let copy = 1; copy <= copiesToPrint; copy++) {
+      const [[{ totalCopies }]] = await db.query(
+        "SELECT COUNT(*) AS totalCopies FROM book_copies WHERE book_id = ?",
+        [bookId]
+      );
+
+      for (const copy of copies) {
         if (currentIndex > 0 && currentIndex % stickersPerPage === 0) {
           doc.addPage({ size: [paper.width, paper.height], margin: 0 });
         }
@@ -701,12 +787,16 @@ export const printQRCodes = async (req, res) => {
           doc.lineWidth(0.5).rect(x, y, stickerWidth, stickerHeight).stroke();
         }
 
-        // ===== QR IMAGE (centered) =====
-        if (imgBuffer) {
-          doc.image(imgBuffer, x + (stickerWidth - qrSize) / 2, y + 6, {
-            fit: [qrSize, qrSize]
-          });
-        }
+        // ===== QR IMAGE: unique per copy (COPY:<accession number>) =====
+        const imgBuffer = await QRCode.toBuffer(`COPY:${copy.accession_no}`, {
+          errorCorrectionLevel: "H",
+          margin: 1,
+          width: 300,
+        });
+
+        doc.image(imgBuffer, x + (stickerWidth - qrSize) / 2, y + 6, {
+          fit: [qrSize, qrSize]
+        });
 
         // ===== TEXT =====
         const textOpts = {
@@ -730,7 +820,10 @@ export const printQRCodes = async (req, res) => {
           textY += 8;
         }
 
-        doc.fontSize(6.5).text(`Copy ${copy} of ${copiesToPrint}`, x + 4, textY, textOpts);
+        doc.fontSize(6.5).text(copy.accession_no, x + 4, textY, textOpts);
+        textY += 8;
+
+        doc.fontSize(6.5).text(`Copy ${copy.copy_no} of ${totalCopies}`, x + 4, textY, textOpts);
 
         currentIndex++;
       }
